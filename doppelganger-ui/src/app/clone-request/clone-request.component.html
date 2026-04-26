@@ -1,0 +1,291 @@
+<mat-card class="doppelganger-card">
+  <mat-card-header>
+    <mat-card-title>
+      <mat-icon class="title-icon">content_copy</mat-icon>
+      Project Doppelgänger
+    </mat-card-title>
+    <mat-card-subtitle>Autonomous Synthetic Data Broker</mat-card-subtitle>
+  </mat-card-header>
+
+  <mat-card-content>
+    <mat-tab-group [(selectedIndex)]="selectedTab" animationDuration="300ms">
+      
+      <!-- TAB 1: TABLE CATALOG -->
+      <mat-tab label="Table Catalog">
+        <div class="tab-content">
+          <p class="tab-description">
+            Browse available tables from OpenMetadata. Tables with PII are highlighted.
+          </p>
+
+          @if (loadingTables()) {
+            <div class="loading-panel">
+              <mat-spinner diameter="40"></mat-spinner>
+              <p>Loading tables from OpenMetadata...</p>
+            </div>
+          } @else {
+            <mat-list class="table-list">
+              @for (table of tables(); track table.fqn) {
+                <mat-list-item 
+                  class="table-item"
+                  [class.has-pii]="table.has_pii"
+                  (click)="selectTable(table)">
+                  <mat-icon matListItemIcon>table_chart</mat-icon>
+                  <div matListItemTitle class="table-name">
+                    {{ table.name }}
+                    @if (table.has_pii) {
+                      <mat-icon class="pii-indicator" [matBadge]="table.pii_count" matBadgeColor="warn">warning</mat-icon>
+                    }
+                  </div>
+                  <div matListItemLine class="table-meta">
+                    {{ table.schema }} • {{ table.column_count }} columns
+                    @if (table.has_pii) {
+                      <span class="needs-synthesis">→ Needs Synthesis</span>
+                    }
+                  </div>
+                </mat-list-item>
+              }
+            </mat-list>
+          }
+        </div>
+      </mat-tab>
+
+      <!-- TAB 2: SYNTHESIS CONFIGURATION -->
+      <mat-tab label="Synthesis Config">
+        <div class="tab-content">
+          <p class="tab-description">
+            Configure and generate synthetic data for PII-tagged tables.
+          </p>
+
+          <form class="clone-form">
+            <mat-form-field appearance="outline" class="full-width">
+              <mat-label>Table FQN (Fully Qualified Name)</mat-label>
+              <input
+                matInput
+                [(ngModel)]="tableFqn"
+                name="tableFqn"
+                placeholder="doppelganger_postgres.doppel_db.production.users_financial_data"
+                [disabled]="loading()"
+              />
+              <mat-icon matSuffix>table_chart</mat-icon>
+              <mat-hint>Format: service.database.schema.table</mat-hint>
+            </mat-form-field>
+
+            <mat-form-field appearance="outline" class="full-width">
+              <mat-label>Your Email (for audit log)</mat-label>
+              <input
+                matInput
+                [(ngModel)]="userEmail"
+                name="userEmail"
+                type="email"
+                placeholder="developer@company.com"
+                [disabled]="loading()"
+              />
+              <mat-icon matSuffix>email</mat-icon>
+            </mat-form-field>
+
+            <div class="slider-container">
+              <label class="slider-label">Number of Synthetic Rows: {{ rowCount }}</label>
+              <mat-slider 
+                min="100" 
+                max="5000" 
+                step="100" 
+                showTickMarks 
+                discrete
+                [disabled]="loading()">
+                <input matSliderThumb [(ngModel)]="rowCount" name="rowCount">
+              </mat-slider>
+              <div class="slider-hints">
+                <span>100</span>
+                <span>5000</span>
+              </div>
+            </div>
+
+            <div class="button-row">
+              @if (loading()) {
+                <button
+                  mat-raised-button
+                  color="primary"
+                  [disabled]="true"
+                  class="action-button"
+                >
+                  <mat-icon>hourglass_empty</mat-icon>
+                  Generating Clone...
+                </button>
+              } @else {
+                <button
+                  mat-raised-button
+                  color="primary"
+                  (click)="requestClone()"
+                  class="action-button"
+                >
+                  <mat-icon>play_arrow</mat-icon>
+                  Generate Synthetic Twin
+                </button>
+              }
+
+              @if (result() || errorMsg()) {
+                <button
+                  mat-stroked-button
+                  (click)="reset()"
+                  [disabled]="loading()"
+                >
+                  <mat-icon>refresh</mat-icon>
+                  Reset
+                </button>
+              }
+            </div>
+          </form>
+
+          @if (loading()) {
+            <div class="loading-panel">
+              <mat-spinner diameter="50"></mat-spinner>
+              <p class="loading-text">Running Doppelgänger workflow...</p>
+              <p class="loading-subtext">
+                Detecting PII → Generating {{ rowCount }} synthetic rows → Creating sandbox table → Tracking lineage
+              </p>
+            </div>
+          }
+
+          @if (result()) {
+            <div class="result-panel success-panel">
+              <div class="result-header">
+                <mat-icon class="success-icon">check_circle</mat-icon>
+                <h3>Synthetic Clone Ready!</h3>
+              </div>
+
+              @if (result()!.has_pii) {
+                <div class="pii-detected">
+                  <mat-icon class="warning-icon">security</mat-icon>
+                  <span class="pii-label">PII Detected:</span>
+                  <mat-chip-set>
+                    @for (tag of result()!.pii_tags; track tag) {
+                      <mat-chip class="pii-chip">
+                        <mat-icon matChipAvatar>warning</mat-icon>
+                        {{ tag }}
+                      </mat-chip>
+                    }
+                  </mat-chip-set>
+                </div>
+              }
+
+              <div class="result-details">
+                <div class="detail-row">
+                  <mat-icon>table_view</mat-icon>
+                  <div class="detail-content">
+                    <strong>Sandbox Table:</strong>
+                    <code>{{ result()!.sandbox_table_fqn }}</code>
+                  </div>
+                </div>
+
+                <div class="detail-row">
+                  <mat-icon>link</mat-icon>
+                  <div class="detail-content">
+                    <strong>OpenMetadata URL:</strong>
+                    <a [href]="result()!.om_url" target="_blank" class="om-link">
+                      View in OpenMetadata
+                      <mat-icon class="external-icon">open_in_new</mat-icon>
+                    </a>
+                  </div>
+                </div>
+              </div>
+
+              <div class="action-buttons">
+                <button
+                  mat-raised-button
+                  color="accent"
+                  (click)="selectedTab.set(2)"
+                  class="view-button"
+                >
+                  <mat-icon>compare</mat-icon>
+                  Compare Data
+                </button>
+              </div>
+            </div>
+          }
+
+          @if (errorMsg()) {
+            <div class="result-panel error-panel">
+              <div class="result-header">
+                <mat-icon class="error-icon">error</mat-icon>
+                <h3>Error Occurred</h3>
+              </div>
+              <p class="error-message">{{ errorMsg() }}</p>
+            </div>
+          }
+        </div>
+      </mat-tab>
+
+      <!-- TAB 3: BEFORE/AFTER COMPARISON -->
+      <mat-tab label="Data Comparison">
+        <div class="tab-content">
+          <p class="tab-description">
+            Compare real data vs synthetic data side-by-side. Notice how PII is different but statistics are similar.
+          </p>
+
+          @if (!realData() && !syntheticData()) {
+            <div class="empty-state">
+              <mat-icon>info</mat-icon>
+              <p>Generate synthetic data first to see the comparison.</p>
+              <button mat-raised-button color="primary" (click)="selectedTab.set(1)">
+                Go to Synthesis Config
+              </button>
+            </div>
+          } @else if (loadingSamples()) {
+            <div class="loading-panel">
+              <mat-spinner diameter="40"></mat-spinner>
+              <p>Loading sample data...</p>
+            </div>
+          } @else {
+            <div class="comparison-container">
+              <!-- Real Data -->
+              <div class="data-panel">
+                <h3 class="panel-title">
+                  <mat-icon>lock</mat-icon>
+                  Real Data (Production)
+                </h3>
+                @if (realData()) {
+                  <div class="table-container">
+                    <table mat-table [dataSource]="realData()!.data" class="data-table">
+                      @for (column of realData()!.columns; track column) {
+                        <ng-container [matColumnDef]="column">
+                          <th mat-header-cell *matHeaderCellDef>{{ column }}</th>
+                          <td mat-cell *matCellDef="let row">{{ row[column] }}</td>
+                        </ng-container>
+                      }
+                      <tr mat-header-row *matHeaderRowDef="realData()!.columns"></tr>
+                      <tr mat-row *matRowDef="let row; columns: realData()!.columns"></tr>
+                    </table>
+                  </div>
+                  <p class="sample-note">Showing first 10 rows of real data</p>
+                }
+              </div>
+
+              <!-- Synthetic Data -->
+              <div class="data-panel">
+                <h3 class="panel-title">
+                  <mat-icon>lock_open</mat-icon>
+                  Synthetic Data (Sandbox)
+                </h3>
+                @if (syntheticData()) {
+                  <div class="table-container">
+                    <table mat-table [dataSource]="syntheticData()!.data" class="data-table">
+                      @for (column of syntheticData()!.columns; track column) {
+                        <ng-container [matColumnDef]="column">
+                          <th mat-header-cell *matHeaderCellDef>{{ column }}</th>
+                          <td mat-cell *matCellDef="let row">{{ row[column] }}</td>
+                        </ng-container>
+                      }
+                      <tr mat-header-row *matHeaderRowDef="syntheticData()!.columns"></tr>
+                      <tr mat-row *matRowDef="let row; columns: syntheticData()!.columns"></tr>
+                    </table>
+                  </div>
+                  <p class="sample-note">Showing first 10 rows of synthetic data</p>
+                }
+              </div>
+            </div>
+          }
+        </div>
+      </mat-tab>
+    </mat-tab-group>
+  </mat-card-content>
+</mat-card>

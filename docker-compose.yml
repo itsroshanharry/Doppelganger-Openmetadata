@@ -1,0 +1,196 @@
+version: "3.8"
+
+services:
+
+  # ─── Your Application PostgreSQL ────────────────────────────────────────────
+  postgres:
+    image: postgres:16
+    container_name: doppelganger-postgres
+    environment:
+      POSTGRES_USER: doppel
+      POSTGRES_PASSWORD: doppel
+      POSTGRES_DB: doppel_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./backend/sql/seed.sql:/docker-entrypoint-initdb.d/seed.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U doppel"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - doppelganger
+
+  # ─── OpenMetadata MySQL Backend ──────────────────────────────────────────────
+  mysql:
+    image: docker.getcollate.io/openmetadata/db:1.12.5
+    container_name: doppelganger-mysql
+    command: "--sort_buffer_size=10M"
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: password
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      # FIX: Use the root password env var correctly
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "--password=password"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    networks:
+      - doppelganger
+
+  # ─── Elasticsearch ───────────────────────────────────────────────────────────
+  elasticsearch:
+    # FIX: OM 1.12.x requires exactly 7.16.3
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.16.3
+    container_name: doppelganger-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - ES_JAVA_OPTS=-Xms1024m -Xmx1024m
+      - xpack.security.enabled=false
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    networks:
+      - doppelganger
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -qE '\"status\":\"green\"|\"status\":\"yellow\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  # ─── OpenMetadata Migration (runs once then exits) ────────────────────────────
+  execute-migrate-all:
+    image: docker.getcollate.io/openmetadata/server:1.12.5
+    container_name: execute_migrate_all
+    command: "./bootstrap/openmetadata-ops.sh migrate"
+    environment:
+      # FIX: Migration must use root to create openmetadata_user
+      DB_DRIVER_CLASS: com.mysql.cj.jdbc.Driver
+      DB_SCHEME: mysql
+      DB_USE_SSL: "false"
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: root
+      DB_USER_PASSWORD: password
+      OM_DATABASE: openmetadata_db
+      MIGRATION_LIMIT_PARAM: 1200
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      - doppelganger
+
+  # ─── OpenMetadata Server ─────────────────────────────────────────────────────
+  openmetadata-server:
+    image: docker.getcollate.io/openmetadata/server:1.12.5
+    container_name: doppelganger-openmetadata
+    restart: always
+    environment:
+      # Database — server uses openmetadata_user (created by migration)
+      DB_DRIVER_CLASS: com.mysql.cj.jdbc.Driver
+      DB_SCHEME: mysql
+      DB_PARAMS: allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC
+      DB_USER: openmetadata_user
+      DB_USER_PASSWORD: openmetadata_password
+      DB_HOST: mysql
+      DB_PORT: 3306
+      OM_DATABASE: openmetadata_db
+      # FIX: Server must advertise its own internal Docker hostname
+      SERVER_HOST_API_URL: http://openmetadata-server:8585/api
+      # Auth
+      AUTHENTICATION_PROVIDER: basic
+      AUTHENTICATION_PUBLIC_KEYS: '[http://localhost:8585/api/v1/system/config/jwks]'
+      AUTHENTICATION_AUTHORITY: http://localhost:8585
+      AUTHENTICATION_ENABLE_SELF_SIGNUP: "true"
+      # Elasticsearch
+      ELASTICSEARCH_HOST: elasticsearch
+      ELASTICSEARCH_PORT: 9200
+      ELASTICSEARCH_SCHEME: http
+      SEARCH_TYPE: elasticsearch
+      # Airflow/Ingestion
+      PIPELINE_SERVICE_CLIENT_ENABLED: "true"
+      # FIX: Use internal Docker container name
+      PIPELINE_SERVICE_CLIENT_ENDPOINT: http://ingestion:8080
+      PIPELINE_SERVICE_CLIENT_CLASS_NAME: "org.openmetadata.service.clients.pipeline.airflow.AirflowRESTClient"
+      AIRFLOW_USERNAME: admin
+      AIRFLOW_PASSWORD: admin
+      AIRFLOW_TIMEOUT: 10
+      FERNET_KEY: "jJ/9sz0g0OHxsfxOoSfdFdmk3ysNmPRnH3TUAbz3IHA="
+    ports:
+      # FIX: Map 8585:8585 (not 8586:8585)
+      - "8585:8585"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+      execute-migrate-all:
+        condition: service_completed_successfully
+    networks:
+      - doppelganger
+    healthcheck:
+      # FIX: Healthcheck must match the container's internal port (8585)
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8585/healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+  # ─── Ingestion / Airflow ─────────────────────────────────────────────────────
+  ingestion:
+    image: docker.getcollate.io/openmetadata/ingestion:1.12.5
+    container_name: doppelganger-ingestion
+    restart: always
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+      openmetadata-server:
+        condition: service_healthy   # FIX: Wait until OM server is actually ready
+    environment:
+      AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__OPENMETADATA_AIRFLOW_APIS__DAG_GENERATED_CONFIGS: /opt/airflow/dag_generated_configs
+      # FIX: Airflow also uses MySQL
+      DB_HOST: mysql
+      DB_PORT: 3306
+      AIRFLOW_DB: airflow_db
+      DB_SCHEME: mysql+mysqldb
+      DB_USER: airflow_user
+      DB_USER_PASSWORD: airflow_pass
+      # FIX: Tell Airflow where to find the OM server
+      OPENMETADATA_SERVER_URL: http://openmetadata-server:8585/api
+    entrypoint: /bin/bash
+    command:
+      - "/opt/airflow/ingestion_dependency.sh"
+    ports:
+      - "8080:8080"
+    networks:
+      - doppelganger
+    volumes:
+      - ingestion_volume_dag_airflow:/opt/airflow/dag_generated_configs
+      - ingestion_volume_dags:/opt/airflow/dags
+      - ingestion_volume_tmp:/tmp
+
+volumes:
+  pgdata:
+  mysql_data:
+  es_data:
+  ingestion_volume_dag_airflow:
+  ingestion_volume_dags:
+  ingestion_volume_tmp:
+
+networks:
+  doppelganger:
+    driver: bridge
